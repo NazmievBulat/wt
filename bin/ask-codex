@@ -1,0 +1,142 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# ask-codex — one-shot question script for Codex
+# Usage: ask-codex --prompt "question" [--file path] [--context path ...] [--no-claude-md]
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+source "${SCRIPT_DIR}/lib/codex-common.sh"
+
+###############################################################################
+# Temp-file cleanup
+###############################################################################
+TMPDIR_ASK="$(mktemp -d)"
+trap 'rm -rf "$TMPDIR_ASK"' EXIT
+
+###############################################################################
+# Parse arguments
+###############################################################################
+prompt=""
+file=""
+contexts=()
+skip_claude_md=false
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --prompt)
+      prompt="$2"
+      shift 2
+      ;;
+    --file)
+      file="$2"
+      shift 2
+      ;;
+    --context)
+      contexts+=("$2")
+      shift 2
+      ;;
+    --no-claude-md)
+      skip_claude_md=true
+      shift
+      ;;
+    *)
+      echo "ERROR: unknown argument: $1" >&2
+      echo "Usage: ask-codex --prompt \"question\" [--file path] [--context path ...] [--no-claude-md]" >&2
+      exit 1
+      ;;
+  esac
+done
+
+if [[ -z "$prompt" ]]; then
+  echo "ERROR: --prompt is required" >&2
+  echo "Usage: ask-codex --prompt \"question\" [--file path] [--context path ...] [--no-claude-md]" >&2
+  exit 1
+fi
+
+###############################################################################
+# Build the full prompt
+###############################################################################
+full_prompt=""
+
+# 1. CLAUDE.md content (unless skipped)
+if [[ "$skip_claude_md" == false ]]; then
+  claude_md="$(discover_claude_md)"
+  if [[ -n "$claude_md" ]]; then
+    full_prompt+="${claude_md}"$'\n'
+  fi
+fi
+
+# 2. User's prompt
+full_prompt+="${prompt}"$'\n'
+
+# 3. File content (if --file provided)
+if [[ -n "$file" ]]; then
+  if [[ ! -f "$file" ]]; then
+    echo "ERROR: file not found: $file" >&2
+    exit 1
+  fi
+  full_prompt+=$'\n'"$(read_file_with_header "$file")"$'\n'
+fi
+
+# 4. Context (if --context provided)
+if [[ ${#contexts[@]} -gt 0 ]]; then
+  full_prompt+=$'\n'"$(assemble_context "${contexts[@]}")"$'\n'
+fi
+
+###############################################################################
+# Run Codex
+###############################################################################
+outfile="${TMPDIR_ASK}/codex-output.md"
+prompt_file="${TMPDIR_ASK}/prompt.txt"
+stderr_file="${TMPDIR_ASK}/stderr.txt"
+timeout_secs="$(config_get "defaults.timeout_seconds" "60")"
+
+# Write prompt to a temp file so run_with_timeout can use it without stdin piping
+printf '%s' "$full_prompt" > "$prompt_file"
+
+# Run Codex in background with watchdog (returns immediately when done)
+exit_code=0
+codex exec --sandbox read-only --ephemeral -o "$outfile" - < "$prompt_file" 2>"$stderr_file" &
+codex_pid=$!
+
+( sleep "$timeout_secs" && kill -9 "$codex_pid" 2>/dev/null ) &
+watchdog_pid=$!
+
+wait "$codex_pid" 2>/dev/null || exit_code=$?
+
+kill "$watchdog_pid" 2>/dev/null || true
+wait "$watchdog_pid" 2>/dev/null || true
+
+if [[ "$exit_code" -ne 0 ]]; then
+  stderr_text="$(cat "$stderr_file" 2>/dev/null || true)"
+
+  if [[ "$exit_code" -eq 137 ]]; then
+    echo "ERROR: codex timed out after ${timeout_secs}s" >&2
+    exit 1
+  fi
+
+  if check_zscaler_block "$stderr_text"; then
+    echo "ERROR: Zscaler is blocking the connection — disable Zscaler and retry" >&2
+    exit 1
+  fi
+
+  if printf '%s' "$stderr_text" | grep -qi "auth"; then
+    echo "ERROR: codex authentication failure" >&2
+    [[ -n "$stderr_text" ]] && echo "$stderr_text" >&2
+    exit 1
+  fi
+
+  echo "ERROR: codex failed (exit code $exit_code)" >&2
+  [[ -n "$stderr_text" ]] && echo "$stderr_text" >&2
+  exit 1
+fi
+
+###############################################################################
+# Output result
+###############################################################################
+if [[ ! -f "$outfile" ]]; then
+  echo "ERROR: codex produced no output" >&2
+  exit 1
+fi
+
+cat "$outfile"

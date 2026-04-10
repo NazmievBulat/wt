@@ -1,0 +1,17 @@
+#!/bin/bash
+# Swap the clicked pane with the main (rightmost/largest) pane
+set -euo pipefail
+
+clicked="$1"
+session="o"
+
+# Find the main pane (rightmost = highest x position)
+main_pane="$(tmux list-panes -t "$session" -F '#{pane_id} #{pane_left}' | sort -k2 -n -r | head -1 | awk '{print $1}')"
+
+# Don't swap if clicking the main pane itself
+[[ "$clicked" == "$main_pane" ]] && exit 0
+
+# Swap panes
+tmux swap-pane -s "$clicked" -t "$main_pane"
+# Focus the main position (where the clicked pane now is)
+tmux select-pane -t "$main_pane"

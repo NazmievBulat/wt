@@ -1,0 +1,12 @@
+monorepo: ~/monorepo
+worktree_dir: ~/monorepo/.claude/worktrees
+default_app: auth
+default_port: 3000
+
+watch:
+  git_interval: 300
+  claude_update_interval: 172800
+
+tmux:
+  session: o
+  conf: ~/.wt/tmux/orchestrator.conf

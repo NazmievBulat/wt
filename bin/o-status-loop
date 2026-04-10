@@ -1,0 +1,108 @@
+#!/usr/bin/env bash
+# Updates tmux window names and colors with status.
+# Runs in background, called by 'o start'.
+set -uo pipefail
+
+O_DIR="${HOME}/.wt"
+O_SESSIONS="${O_DIR}/sessions"
+O_SESSION_NAME="o"
+
+_set_tab() {
+  local idx="$1" icon="$2" short="$3" fg="$4" bg="$5"
+  tmux rename-window -t "${O_SESSION_NAME}:${idx}" "${icon} ${short}" 2>/dev/null || true
+  tmux set-window-option -t "${O_SESSION_NAME}:${idx}" window-status-format \
+    "#[fg=${fg},bg=${bg}]  #{window_index}:#{window_name}  #[default]" 2>/dev/null || true
+}
+
+while true; do
+  # Window 0 = main
+  main_pane="$(tmux list-panes -t "${O_SESSION_NAME}:0" -F '#{pane_id}' 2>/dev/null | head -1)" || true
+  if [[ -n "$main_pane" ]]; then
+    main_lines="$(tmux capture-pane -t "$main_pane" -p -S -30 2>/dev/null)"
+    if echo "$main_lines" | grep -q 'esc to interrupt'; then
+      _set_tab 0 ">>>" "main" "black" "yellow"
+    elif echo "$main_lines" | grep -qE 'for shortcuts|Claude Code'; then
+      _set_tab 0 "..." "main" "white" "default"
+    else
+      _set_tab 0 "" "main" "white" "default"
+    fi
+  fi
+
+  # All worktree windows — use win_idx from session files
+  for sf in "${O_SESSIONS}"/*.json; do
+    [[ -f "$sf" ]] || continue
+    name="$(basename "$sf" .json)"
+    short="$name"
+
+    win_idx="$(jq -r '.win_idx // empty' "$sf")"
+    [[ -n "$win_idx" ]] || continue
+
+    # Check window still exists
+    tmux list-windows -t "$O_SESSION_NAME" -F '#{window_index}' 2>/dev/null | grep -qx "$win_idx" || continue
+
+    pane_id="$(tmux list-panes -t "${O_SESSION_NAME}:${win_idx}" -F '#{pane_id}' 2>/dev/null | head -1)" || continue
+    [[ -n "$pane_id" ]] || continue
+
+    # Verify this window belongs to this session (not reused by another worktree)
+    pane_cwd="$(tmux display-message -t "$pane_id" -p '#{pane_current_path}' 2>/dev/null)" || continue
+    session_path="$(jq -r '.path // empty' "$sf")"
+    if [[ -n "$session_path" && -n "$pane_cwd" ]]; then
+      case "$pane_cwd" in
+        "$session_path"*) ;; # matches — this window belongs to this session
+        *) continue ;;       # wrong window — skip
+      esac
+    fi
+
+    pane_pid="$(tmux display-message -t "$pane_id" -p '#{pane_pid}' 2>/dev/null)" || continue
+    child_count="$(pgrep -P "$pane_pid" 2>/dev/null | wc -l | tr -d ' ')"
+
+    old_status="$(jq -r '.status // "unknown"' "$sf")"
+
+    if [[ "$child_count" -gt 0 ]]; then
+      last_lines="$(tmux capture-pane -t "$pane_id" -p -S -30 2>/dev/null)"
+
+      # Check if claude is actually a child process (reliable, not screen-based)
+      is_claude=false
+      if pgrep -P "$pane_pid" 2>/dev/null | while read cpid; do
+        ps -p "$cpid" -o comm= 2>/dev/null
+      done | grep -q 'claude'; then
+        is_claude=true
+      fi
+
+      if [[ "$is_claude" == "true" ]]; then
+        if echo "$last_lines" | grep -q 'esc to interrupt'; then
+          _set_tab "$win_idx" ">>>" "$short" "black" "yellow"
+          new_status="running"
+        else
+          _set_tab "$win_idx" "..." "$short" "white" "default"
+          new_status="idle"
+        fi
+      elif echo "$last_lines" | grep -qE 'nx dev|localhost|Ready in|INTERACTIVE|GET /|POST /|PUT /|DELETE /'; then
+        _set_tab "$win_idx" "DEV" "$short" "black" "cyan"
+        new_status="dev"
+      else
+        _set_tab "$win_idx" "..." "$short" "white" "default"
+        new_status="running"
+      fi
+
+      if [[ "$old_status" != "$new_status" ]]; then
+        tmp="${sf}.tmp"
+        jq --arg s "$new_status" '.status = $s' "$sf" > "$tmp" && mv "$tmp" "$sf"
+      fi
+    else
+      if [[ "$old_status" != "done" && "$old_status" != "failed" ]]; then
+        _set_tab "$win_idx" "OK" "$short" "black" "green"
+        tmp="${sf}.tmp"
+        jq '.status = "done"' "$sf" > "$tmp" && mv "$tmp" "$sf"
+      else
+        case "$old_status" in
+          done)   _set_tab "$win_idx" "OK" "$short" "black" "green" ;;
+          failed) _set_tab "$win_idx" "ERR" "$short" "white" "red" ;;
+          *)      _set_tab "$win_idx" "--" "$short" "white" "default" ;;
+        esac
+      fi
+    fi
+  done
+
+  sleep 3
+done

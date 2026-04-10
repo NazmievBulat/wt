@@ -1,0 +1,389 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# codex-review — execute a single Codex review call
+# Part of the codex-review-gate system.
+# See: ~/.wt/docs/specs/2026-03-13-codex-review-gate-design.md
+
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+LIB_DIR="$(dirname "$SCRIPT_DIR")/lib"
+
+# shellcheck source=../lib/codex-common.sh
+source "${LIB_DIR}/codex-common.sh"
+
+###############################################################################
+# Temp file cleanup
+###############################################################################
+TMPFILES=()
+cleanup() {
+  if [[ ${#TMPFILES[@]} -gt 0 ]]; then
+    for f in "${TMPFILES[@]}"; do
+      rm -f "$f" 2>/dev/null || true
+    done
+  fi
+}
+trap cleanup EXIT
+
+make_tmpfile() {
+  local f
+  f="$(mktemp /tmp/codex-review-out.XXXXXX)"
+  TMPFILES+=("$f")
+  printf '%s' "$f"
+}
+
+###############################################################################
+# Usage
+###############################################################################
+usage() {
+  cat >&2 <<'EOF'
+Usage: codex-review --stage <spec|plan|code> --file <path> [OPTIONS]
+
+Required:
+  --stage <spec|plan|code>   Review stage
+  --file <path>              File to review (repeatable)
+
+Options:
+  --context <path>           Context file or directory (repeatable)
+  --iteration <N>            Current iteration number (default: 1)
+  --max-iterations <N>       Max review loops (default: from config)
+  --ntfy-topic <topic>       ntfy.sh topic (default: from config)
+  --no-claude-md             Skip CLAUDE.md discovery
+  --dry-run                  Print assembled prompt, don't call Codex
+  -h, --help                 Show this help
+EOF
+  exit 2
+}
+
+###############################################################################
+# Argument parsing
+###############################################################################
+STAGE=""
+FILES=()
+CONTEXTS=()
+ITERATION=1
+MAX_ITERATIONS=""
+NTFY_TOPIC=""
+NO_CLAUDE_MD=false
+DRY_RUN=false
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --stage)
+      STAGE="$2"
+      shift 2
+      ;;
+    --file)
+      FILES+=("$2")
+      shift 2
+      ;;
+    --context)
+      CONTEXTS+=("$2")
+      shift 2
+      ;;
+    --iteration)
+      ITERATION="$2"
+      shift 2
+      ;;
+    --max-iterations)
+      MAX_ITERATIONS="$2"
+      shift 2
+      ;;
+    --ntfy-topic)
+      NTFY_TOPIC="$2"
+      shift 2
+      ;;
+    --no-claude-md)
+      NO_CLAUDE_MD=true
+      shift
+      ;;
+    --dry-run)
+      DRY_RUN=true
+      shift
+      ;;
+    -h|--help)
+      usage
+      ;;
+    *)
+      echo "ERROR: unknown argument: $1" >&2
+      usage
+      ;;
+  esac
+done
+
+###############################################################################
+# Defaults from config
+###############################################################################
+if [[ -z "$MAX_ITERATIONS" ]]; then
+  MAX_ITERATIONS="$(config_get "defaults.max_iterations" "5")"
+fi
+if [[ -z "$NTFY_TOPIC" ]]; then
+  NTFY_TOPIC="$(config_get "defaults.ntfy_topic" "codex-review")"
+fi
+TIMEOUT_SECS="$(config_get "defaults.timeout_seconds" "60")"
+
+###############################################################################
+# Validation
+###############################################################################
+if [[ -z "$STAGE" ]]; then
+  echo "ERROR: --stage is required" >&2
+  usage
+fi
+
+case "$STAGE" in
+  spec|plan|code) ;;
+  *)
+    echo "ERROR: --stage must be spec, plan, or code (got: $STAGE)" >&2
+    exit 2
+    ;;
+esac
+
+if [[ ${#FILES[@]} -eq 0 ]]; then
+  echo "ERROR: at least one --file is required" >&2
+  usage
+fi
+
+for f in "${FILES[@]}"; do
+  if [[ ! -f "$f" ]]; then
+    echo "ERROR: file not found: $f" >&2
+    exit 2
+  fi
+done
+
+# Check if context is required for this stage
+context_required="$(config_get "stages.${STAGE}.context_required" "false")"
+if [[ "$context_required" == "true" && ${#CONTEXTS[@]} -eq 0 ]]; then
+  echo "ERROR: --context is required for stage '$STAGE'" >&2
+  exit 2
+fi
+
+###############################################################################
+# JSON output helper
+###############################################################################
+emit_json() {
+  local status="$1"
+  local iteration="$2"
+  local summary="$3"
+  shift 3
+  # Remaining args are findings
+  local findings_json="[]"
+  if [[ $# -gt 0 ]]; then
+    findings_json="$(printf '%s\n' "$@" | jq -R . | jq -s .)"
+  fi
+  jq -n \
+    --arg status "$status" \
+    --argjson iteration "$iteration" \
+    --arg summary "$summary" \
+    --argjson findings "$findings_json" \
+    '{ status: $status, iteration: $iteration, findings: $findings, summary: $summary }'
+}
+
+###############################################################################
+# Prompt assembly
+###############################################################################
+
+# 1. Discover CLAUDE.md (unless --no-claude-md)
+claude_md_content=""
+if [[ "$NO_CLAUDE_MD" == false ]]; then
+  # Use the first --file's directory as starting point
+  first_file_dir="$(dirname "$(realpath "${FILES[0]}")")"
+  claude_md_content="$(discover_claude_md "$first_file_dir")"
+fi
+
+# 2. Assemble artifact from --file args
+artifact_content="$(assemble_artifact "${FILES[@]}")"
+
+# 3. Assemble context from --context args with proximity sorting
+context_content=""
+if [[ ${#CONTEXTS[@]} -gt 0 ]]; then
+  # Build space-separated artifact files string for proximity sorting
+  artifact_files_str="${FILES[*]}"
+  context_content="$(assemble_context_with_priority "$artifact_files_str" "${CONTEXTS[@]}")"
+fi
+
+# 4. Load prompt template path from config
+template_rel="$(config_get "stages.${STAGE}.prompt_template" "")"
+if [[ -z "$template_rel" ]]; then
+  echo "ERROR: no prompt_template configured for stage '$STAGE'" >&2
+  exit 2
+fi
+template_path="${CODEX_REVIEW_CONFIG_DIR}/${template_rel}"
+if [[ ! -f "$template_path" ]]; then
+  echo "ERROR: prompt template not found: $template_path" >&2
+  exit 2
+fi
+
+# 5. Build prompt
+prompt="$(build_prompt "$template_path" "$claude_md_content" "$artifact_content" "$context_content" "$STAGE")"
+
+# 6. Dry run — print prompt and exit
+if [[ "$DRY_RUN" == true ]]; then
+  printf '%s\n' "$prompt"
+  exit 0
+fi
+
+###############################################################################
+# Codex invocation
+###############################################################################
+outfile="$(make_tmpfile)"
+errfile="$(make_tmpfile)"
+promptfile="$(make_tmpfile)"
+printf '%s' "$prompt" > "$promptfile"
+
+# Run Codex in foreground (returns immediately when done).
+# Background watchdog kills it only if it hangs past timeout.
+codex_exit=0
+codex exec --sandbox read-only --ephemeral -o "$outfile" - < "$promptfile" 2>"$errfile" &
+codex_pid=$!
+
+# Watchdog: kill after timeout
+( sleep "$TIMEOUT_SECS" && kill -9 "$codex_pid" 2>/dev/null ) &
+watchdog_pid=$!
+
+# Wait for Codex to finish (returns as soon as done, no waiting for timeout)
+wait "$codex_pid" 2>/dev/null || codex_exit=$?
+
+# Kill watchdog since Codex finished
+kill "$watchdog_pid" 2>/dev/null || true
+wait "$watchdog_pid" 2>/dev/null || true
+
+###############################################################################
+# Error handling
+###############################################################################
+stderr_text=""
+if [[ -f "$errfile" ]]; then
+  stderr_text="$(cat "$errfile")"
+fi
+
+if [[ "$codex_exit" -ne 0 ]]; then
+  error_summary=""
+
+  # Timeout (killed by signal 9 => exit 137)
+  if [[ "$codex_exit" -eq 137 ]]; then
+    error_summary="Codex timed out after ${TIMEOUT_SECS}s"
+
+  # Zscaler block
+  elif check_zscaler_block "$stderr_text"; then
+    error_summary="Zscaler SSL interception detected"
+
+  # Auth errors
+  elif printf '%s' "$stderr_text" | grep -qi -e "authentication" -e "unauthorized" -e "api key" -e "401"; then
+    error_summary="Codex auth error — check Codex CLI auth"
+
+  # Generic error
+  else
+    error_summary="Codex exited with code ${codex_exit}"
+    if [[ -n "$stderr_text" ]]; then
+      error_summary="${error_summary}: ${stderr_text}"
+    fi
+  fi
+
+  # Build file list for notification
+  file_list=""
+  for f in "${FILES[@]}"; do
+    file_list="${file_list}${f}"$'\n'
+  done
+
+  # Send ntfy for errors
+  send_ntfy "$NTFY_TOPIC" \
+    "Codex Review ${STAGE} - ERROR" \
+    "$(printf '%s\nFiles: %s\nIteration: %d/%d' "$error_summary" "$file_list" "$ITERATION" "$MAX_ITERATIONS")" \
+    "rotating_light"
+
+  emit_json "error" "$ITERATION" "$error_summary"
+  exit 2
+fi
+
+###############################################################################
+# Output parsing
+###############################################################################
+codex_output=""
+if [[ -f "$outfile" ]]; then
+  codex_output="$(cat "$outfile")"
+fi
+
+status=""
+summary=""
+findings=()
+
+# Check for APPROVED (case insensitive)
+if printf '%s' "$codex_output" | grep -qi "APPROVED"; then
+  status="approved"
+  summary="Review approved"
+
+# Check for ISSUES FOUND
+elif printf '%s' "$codex_output" | grep -qi "ISSUES FOUND"; then
+  status="issues"
+
+  # Extract findings: lines starting with "- " after "ISSUES FOUND"
+  in_findings=false
+  while IFS= read -r line; do
+    if printf '%s' "$line" | grep -qi "ISSUES FOUND"; then
+      in_findings=true
+      continue
+    fi
+    if [[ "$in_findings" == true ]]; then
+      # Extract lines starting with "- "
+      if [[ "$line" == "- "* ]]; then
+        findings+=("${line#- }")
+      fi
+      # Extract SUMMARY line
+      if [[ "$line" == SUMMARY:* ]]; then
+        summary="${line#SUMMARY: }"
+        summary="${summary#SUMMARY:}"
+        summary="$(printf '%s' "$summary" | sed 's/^[[:space:]]*//')"
+      fi
+    fi
+  done <<< "$codex_output"
+
+  if [[ -z "$summary" ]]; then
+    summary="Issues found in ${STAGE} review"
+  fi
+
+# Unparseable output — treat as error
+else
+  status="error"
+  summary="Unparseable Codex output: ${codex_output}"
+
+  send_ntfy "$NTFY_TOPIC" \
+    "Codex Review ${STAGE} - ERROR" \
+    "$(printf 'Unparseable output.\nFiles: %s\nIteration: %d/%d' "${FILES[*]}" "$ITERATION" "$MAX_ITERATIONS")" \
+    "rotating_light"
+
+  emit_json "error" "$ITERATION" "$summary"
+  exit 2
+fi
+
+###############################################################################
+# Exhaustion check
+###############################################################################
+if [[ "$ITERATION" -eq "$MAX_ITERATIONS" && "$status" == "issues" ]]; then
+  status="exhausted"
+
+  file_list=""
+  for f in "${FILES[@]}"; do
+    file_list="${file_list}${f}"$'\n'
+  done
+
+  send_ntfy "$NTFY_TOPIC" \
+    "Codex Review ${STAGE} - EXHAUSTED" \
+    "$(printf '%s\nFiles: %s\nIteration: %d/%d' "$summary" "$file_list" "$ITERATION" "$MAX_ITERATIONS")" \
+    "warning"
+fi
+
+###############################################################################
+# JSON output
+###############################################################################
+if [[ ${#findings[@]} -gt 0 ]]; then
+  emit_json "$status" "$ITERATION" "$summary" "${findings[@]}"
+else
+  emit_json "$status" "$ITERATION" "$summary"
+fi
+
+###############################################################################
+# Exit code
+###############################################################################
+case "$status" in
+  approved) exit 0 ;;
+  issues)   exit 1 ;;
+  *)        exit 2 ;;
+esac

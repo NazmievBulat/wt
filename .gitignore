@@ -1,0 +1,13 @@
+sessions/
+logs/
+*.log
+
+# Local MCP config (contains absolute paths)
+.mcp.json
+mcp/**/.mcp.json
+
+# Personal research notes (may contain project-specific content)
+research/
+
+# Local Claude Code settings
+.claude/
