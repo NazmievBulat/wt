@@ -41,7 +41,7 @@ o rm my-feature
 
 1. **Clone this repo** into `~/.wt`:
    ```bash
-   git clone https://github.com/First-horizon/wt ~/.wt
+   git clone https://github.com/NazmievBulat/wt ~/.wt
    ```
 
 2. **Add the `bin/` directory to your PATH** (in `~/.zshrc` or `~/.bashrc`):
@@ -50,12 +50,17 @@ o rm my-feature
    source ~/.zshrc
    ```
 
-3. **Edit `~/.wt/config.yaml`** to match your project (see [Configuration](#configuration) below).
+3. **Create your config** from the example:
+   ```bash
+   cp ~/.wt/config.yaml.example ~/.wt/config.yaml
+   ```
+   Then edit `~/.wt/config.yaml` to set your repo path and app name (see [Configuration](#configuration)).
 
-4. **Start the session**:
+4. **Start the session** — this runs a preflight check first:
    ```bash
    o start
    ```
+   If anything is missing (wrong paths, missing tools, old tmux), it will tell you exactly what to fix.
 
 > **Note:** `o new` runs `pnpm install --frozen-lockfile` after creating a worktree. If you use a different package manager, edit the `_cmd_new` function in `bin/o`.
 
@@ -70,7 +75,7 @@ o rm my-feature
 
 monorepo: ~/monorepo              # Path to your git repo
 worktree_dir: ~/monorepo/.claude/worktrees  # Where worktrees are created
-default_app: auth                 # App name used by `o dev` (your project's app)
+default_app: your-app-name        # App name used by `o dev` (your project's app)
 default_port: 3000                # Port used by `o dev`
 
 watch:

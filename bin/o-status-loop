@@ -19,9 +19,9 @@ while true; do
   main_pane="$(tmux list-panes -t "${O_SESSION_NAME}:0" -F '#{pane_id}' 2>/dev/null | head -1)" || true
   if [[ -n "$main_pane" ]]; then
     main_lines="$(tmux capture-pane -t "$main_pane" -p -S -30 2>/dev/null)"
-    if echo "$main_lines" | grep -q 'esc to interrupt'; then
+    if echo "$main_lines" | grep -qE 'Running…|Running\.\.\.|⠋|⠙|⠹|⠸|⠼|⠴|⠦|⠧|⠇|⠏|esc to interrupt'; then
       _set_tab 0 ">>>" "main" "black" "yellow"
-    elif echo "$main_lines" | grep -qE 'for shortcuts|Claude Code'; then
+    elif echo "$main_lines" | grep -qE 'for shortcuts|Claude Code|❯'; then
       _set_tab 0 "..." "main" "white" "default"
     else
       _set_tab 0 "" "main" "white" "default"
@@ -60,6 +60,7 @@ while true; do
 
     if [[ "$child_count" -gt 0 ]]; then
       last_lines="$(tmux capture-pane -t "$pane_id" -p -S -30 2>/dev/null)"
+      last_few="$(tmux capture-pane -t "$pane_id" -p -S -3 2>/dev/null)"
 
       # Check if claude is actually a child process (reliable, not screen-based)
       is_claude=false
@@ -70,7 +71,28 @@ while true; do
       fi
 
       if [[ "$is_claude" == "true" ]]; then
-        if echo "$last_lines" | grep -q 'esc to interrupt'; then
+        # Find claude's PID and check if it has active children (tool execution)
+        claude_pid=""
+        while IFS= read -r cpid; do
+          if ps -p "$cpid" -o comm= 2>/dev/null | grep -q 'claude'; then
+            claude_pid="$cpid"
+            break
+          fi
+        done < <(pgrep -P "$pane_pid" 2>/dev/null)
+
+        # Check for tool execution: claude spawns zsh/bash when running a tool
+        # Persistent node/uv children (tsserver, LSP) are always present — ignore them
+        claude_tool_running=false
+        if [[ -n "$claude_pid" ]]; then
+          if pgrep -P "$claude_pid" 2>/dev/null | while IFS= read -r cpid; do
+            ps -p "$cpid" -o comm= 2>/dev/null || true
+          done | grep -qE '(zsh|bash|sh)$'; then
+            claude_tool_running=true
+          fi
+        fi
+
+
+        if [[ "$claude_tool_running" == "true" ]]; then
           _set_tab "$win_idx" ">>>" "$short" "black" "yellow"
           new_status="running"
         else
@@ -104,5 +126,5 @@ while true; do
     fi
   done
 
-  sleep 3
+  sleep 1
 done

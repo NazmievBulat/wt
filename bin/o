@@ -111,12 +111,73 @@ _pane_capture() {
 }
 
 # ── Start/Attach ────────────────────────────────────────
+_cmd_preflight() {
+  local ok=true
+
+  # Required tools
+  for tool in tmux jq yq git claude; do
+    if ! command -v "$tool" &>/dev/null; then
+      _warn "Missing required tool: ${tool}"
+      case "$tool" in
+        tmux)   _info "  Install: brew install tmux" ;;
+        jq)     _info "  Install: brew install jq" ;;
+        yq)     _info "  Install: brew install yq" ;;
+        claude) _info "  Install: npm install -g @anthropic-ai/claude-code" ;;
+        git)    _info "  Install: xcode-select --install" ;;
+      esac
+      ok=false
+    fi
+  done
+
+  # config.yaml exists
+  if [[ ! -f "$O_CONFIG" ]]; then
+    _warn "Missing config: ${O_CONFIG}"
+    _info "  Copy the example: cp ~/.wt/config.yaml.example ~/.wt/config.yaml"
+    ok=false
+  else
+    # monorepo path exists
+    if [[ ! -d "$MONOREPO" ]]; then
+      _warn "Monorepo path not found: ${MONOREPO}"
+      _info "  Edit ~/.wt/config.yaml and set 'monorepo' to your repo path"
+      ok=false
+    fi
+
+    # worktree dir parent exists
+    local wt_parent; wt_parent="$(dirname "$WORKTREE_DIR")"
+    if [[ ! -d "$wt_parent" ]]; then
+      _warn "Worktree parent dir not found: ${wt_parent}"
+      _info "  Edit ~/.wt/config.yaml and set 'worktree_dir' to a valid path"
+      ok=false
+    fi
+  fi
+
+  # tmux version >= 3.3
+  local tmux_ver; tmux_ver="$(tmux -V 2>/dev/null | grep -oE '[0-9]+\.[0-9]+' | head -1)"
+  if [[ -n "$tmux_ver" ]]; then
+    local major; major="$(echo "$tmux_ver" | cut -d. -f1)"
+    local minor; minor="$(echo "$tmux_ver" | cut -d. -f2)"
+    if (( major < 3 || (major == 3 && minor < 3) )); then
+      _warn "tmux ${tmux_ver} is too old — need 3.3+"
+      _info "  Upgrade: brew upgrade tmux"
+      ok=false
+    fi
+  fi
+
+  if [[ "$ok" == false ]]; then
+    _err "Preflight failed — fix the above issues and re-run 'o start'"
+  fi
+
+  _info "✓ Preflight passed"
+}
+
 _cmd_start() {
   if _tmux_running; then
     _info "Session '$O_SESSION_NAME' already running. Attaching..."
     _cmd_attach
     return
   fi
+
+  _cmd_preflight
 
   _info "Starting orchestrator session..."
 

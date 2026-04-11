@@ -1,0 +1,25 @@
+# ~/.wt/config.yaml
+# Copy this file to config.yaml and edit for your setup:
+#   cp ~/.wt/config.yaml.example ~/.wt/config.yaml
+
+# Path to your git repository
+monorepo: ~/monorepo
+
+# Where worktrees will be created (must be inside or alongside the repo)
+worktree_dir: ~/monorepo/.claude/worktrees
+
+# App name passed to `pnpm nx dev <app>` when you run `o dev`
+default_app: your-app-name
+
+# Port for the dev server
+default_port: 3000
+
+watch:
+  # Seconds between git fetch cycles (background `o watch` daemon)
+  git_interval: 300
+  # Seconds between Claude CLI auto-update checks
+  claude_update_interval: 172800
+
+tmux:
+  session: o
+  conf: ~/.wt/tmux/orchestrator.conf
